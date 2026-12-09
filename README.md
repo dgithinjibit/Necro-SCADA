@@ -117,6 +117,16 @@ The AI evolves the *strategy*. The PLC enforces the *safety*. The SCADA visualiz
 
 ---
 
+### Project Scope: Stage 1 vs Stage 2
+
+**Stage 1 (Fixathon Deliverable - Validated Simulation):**  
+This build is a fully functional Software-in-the-Loop (SIL) control system. It proves that an evolutionary AI can dynamically optimize charging policies, while a deterministic Soft-PLC enforces hard safety clamps and ramps. All telemetry, optimization, and SCADA visualization are simulated but architecturally identical to a physical deployment.
+
+**Stage 2 (Post-Hackathon Field Validation):**  
+- Integration with physical second-life e-waste battery banks and real BMS hardware.
+- Deployment of Fetch.ai uAgents on edge devices (Raspberry Pi) for decentralized mesh networking.
+- Full symbolic reasoning integration using OpenCog Hyperon's native MeTTa language.
+
 ## The 4 Technical Challenges We Solved
 
 Merging evolutionary AI with industrial PLC control is notoriously hard. Here's how we addressed each challenge:

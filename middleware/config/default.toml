@@ -1,0 +1,17 @@
+[mqtt]
+broker_host = "localhost"
+broker_port = 1883
+client_id = "necro-scada-middleware"
+
+[mqtt.topics]
+setpoint = "necro-grid/moses/setpoint"
+sensors = "necro-grid/sensors"
+
+[modbus]
+host = "127.0.0.1"
+port = 502
+
+[plc.registers]
+ai_target_current = 100
+actual_current = 102
+battery_temp = 104

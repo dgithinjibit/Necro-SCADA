@@ -1,0 +1,220 @@
+(**********************************************************************
+ * PROJECT:       Necro-SCADA - The Frankenstein Microgrid
+ * PROGRAM:       Necro_Scada_Controller
+ * DESCRIPTION:   AI-Adaptive Battery Management with Deterministic Safety
+ * AUTHOR:        Fixathon Team 2026
+ * DATE:          2026-12-15
+ * VERSION:       1.0.0
+ * 
+ * SAFETY PHILOSOPHY:
+ *   - AI provides STRATEGY (setpoints)
+ *   - PLC enforces SAFETY (hard limits, ramps, interlocks)
+ *   - AI NEVER overrides physical safety
+ * 
+ * REGISTER MAP:
+ *   MW100 - AI_Target_Current (x10, e.g., 50 = 5.0A)
+ *   MW102 - Actual_Current (x10, output to contactor)
+ *   MW104 - Battery_Temp (x10, e.g., 350 = 35.0°C)
+ *   MW106 - Max_Safe_Limit (configurable, default 100 = 10.0A)
+ *   MW108 - Derate_Threshold_Temp (default 450 = 45.0°C)
+ *   MW110 - Derate_Target_Current (default 20 = 2.0A)
+ *   MW112 - Ramp_Rate (default 5 = 0.5A per scan)
+ *   MW114 - Comm_Watchdog_Timer (seconds since last AI update)
+ *   
+ *   MX0.0 - Contactor_Close (digital output)
+ *   MX0.1 - Alarm_Safety_Limit_Hit
+ *   MX0.2 - Alarm_Thermal_Derate
+ *   MX0.3 - Alarm_Comm_Lost
+ *   MX0.4 - Alarm_Overtemp_Critical
+ *   MX0.5 - System_Healthy
+ **********************************************************************)
+
+PROGRAM Necro_Scada_Controller
+
+VAR
+    (* ===== INPUTS FROM AI / SCADA ===== *)
+    AI_Target_Current     AT %MW100 : INT := 0;      (* AI setpoint in 0.1A units *)
+    Battery_Temp          AT %MW104 : INT := 250;    (* Temperature in 0.1°C units *)
+    Max_Safe_Limit        AT %MW106 : INT := 100;    (* Absolute max current 10.0A *)
+    Derate_Threshold_Temp AT %MW108 : INT := 450;    (* Derate above 45.0°C *)
+    Derate_Target_Current AT %MW110 : INT := 20;     (* Drop to 2.0A when hot *)
+    Ramp_Rate             AT %MW112 : INT := 5;      (* 0.5A per scan cycle *)
+    
+    (* ===== OUTPUTS TO HARDWARE ===== *)
+    Actual_Current        AT %MW102 : INT := 0;      (* Current being output *)
+    Contactor_Close       AT %QX0.0 : BOOL := FALSE; (* Physical relay output *)
+    
+    (* ===== ALARM FLAGS FOR SCADA ===== *)
+    Alarm_Safety_Limit_Hit  AT %QX0.1 : BOOL := FALSE;
+    Alarm_Thermal_Derate    AT %QX0.2 : BOOL := FALSE;
+    Alarm_Comm_Lost         AT %QX0.3 : BOOL := FALSE;
+    Alarm_Overtemp_Critical AT %QX0.4 : BOOL := FALSE;
+    System_Healthy          AT %QX0.5 : BOOL := TRUE;
+    
+    (* ===== INTERNAL STATE ===== *)
+    Effective_Target      : INT := 0;     (* Target after safety checks *)
+    Comm_Watchdog_Timer   AT %MW114 : INT := 0;     (* Seconds since last AI update *)
+    Last_AI_Target        : INT := -1;    (* Detect if AI is sending new values *)
+    State                 : INT := 0;     (* 0=IDLE, 1=CHARGING, 2=DERATED, 3=FAULT *)
+    Hysteresis_Counter    : INT := 0;     (* Prevent thermal oscillation *)
+    
+    (* ===== CONSTANTS ===== *)
+    CRITICAL_TEMP         : INT := 600;   (* 60.0°C - HARD SHUTDOWN *)
+    WATCHDOG_TIMEOUT      : INT := 10;    (* 10 seconds without AI update *)
+    HYSTERESIS_CYCLES     : INT := 5;     (* Wait 5 cycles before re-engaging *)
+    
+END_VAR
+
+VAR RETAIN
+    (* Retained variables survive power cycles *)
+    Total_Energy_Delivered : DINT := 0;  (* kWh x 1000 *)
+    Fault_Count            : INT := 0;
+END_VAR
+
+(* ====================================================================
+ * SECTION 1: COMMUNICATION WATCHDOG
+ * Detect if AI has stopped sending updates (network failure, crash)
+ * ==================================================================== *)
+
+IF AI_Target_Current <> Last_AI_Target THEN
+    (* AI sent a new value - reset watchdog *)
+    Comm_Watchdog_Timer := 0;
+    Last_AI_Target := AI_Target_Current;
+    Alarm_Comm_Lost := FALSE;
+ELSE
+    (* No new AI command - increment watchdog *)
+    Comm_Watchdog_Timer := Comm_Watchdog_Timer + 1;
+    
+    IF Comm_Watchdog_Timer > WATCHDOG_TIMEOUT THEN
+        Alarm_Comm_Lost := TRUE;
+        (* FAIL-SAFE: Gradually ramp down to zero *)
+        AI_Target_Current := 0;
+    END_IF;
+END_IF;
+
+(* ====================================================================
+ * SECTION 2: CRITICAL TEMPERATURE INTERLOCK (HARD SAFETY)
+ * This NEVER gets overridden by AI. Period.
+ * ==================================================================== *)
+
+IF Battery_Temp >= CRITICAL_TEMP THEN
+    (* EMERGENCY SHUTDOWN - Battery is in thermal runaway territory *)
+    Effective_Target := 0;
+    Actual_Current := 0;
+    Contactor_Close := FALSE;
+    Alarm_Overtemp_Critical := TRUE;
+    State := 3; (* FAULT state *)
+    Fault_Count := Fault_Count + 1;
+    
+    (* Exit program - nothing else matters *)
+    RETURN;
+END_IF;
+
+(* Clear critical alarm if temp drops below threshold with hysteresis *)
+IF Battery_Temp < (CRITICAL_TEMP - 50) THEN (* 55.0°C hysteresis *)
+    Alarm_Overtemp_Critical := FALSE;
+END_IF;
+
+(* ====================================================================
+ * SECTION 3: THERMAL DERATING (ADAPTIVE SAFETY)
+ * If battery is getting warm, AI's target is overridden to safe level
+ * ==================================================================== *)
+
+IF Battery_Temp >= Derate_Threshold_Temp THEN
+    (* Battery is hot - override AI with safe current *)
+    Effective_Target := Derate_Target_Current;
+    Alarm_Thermal_Derate := TRUE;
+    State := 2; (* DERATED state *)
+    
+    (* Hysteresis: Don't immediately re-engage when temp drops slightly *)
+    Hysteresis_Counter := HYSTERESIS_CYCLES;
+ELSE
+    IF Hysteresis_Counter > 0 THEN
+        (* Still in hysteresis period - stay derated *)
+        Hysteresis_Counter := Hysteresis_Counter - 1;
+        Effective_Target := Derate_Target_Current;
+    ELSE
+        (* Normal operation - trust AI's target (subject to next check) *)
+        Effective_Target := AI_Target_Current;
+        Alarm_Thermal_Derate := FALSE;
+        State := 1; (* CHARGING state *)
+    END_IF;
+END_IF;
+
+(* ====================================================================
+ * SECTION 4: HARD SAFETY LIMIT (ABSOLUTE MAXIMUM)
+ * Even if AI requests 500A, we clamp to hardware limit
+ * ==================================================================== *)
+
+IF Effective_Target > Max_Safe_Limit THEN
+    Effective_Target := Max_Safe_Limit;
+    Alarm_Safety_Limit_Hit := TRUE;
+ELSE
+    Alarm_Safety_Limit_Hit := FALSE;
+END_IF;
+
+(* Also check for negative/invalid values *)
+IF Effective_Target < 0 THEN
+    Effective_Target := 0;
+END_IF;
+
+(* ====================================================================
+ * SECTION 5: SMOOTH RAMPING (PREVENT ELECTRICAL SHOCK)
+ * Degraded batteries can't handle sudden current changes
+ * Ramp up/down gradually to protect chemistry
+ * ==================================================================== *)
+
+IF Actual_Current < Effective_Target THEN
+    (* Ramping UP *)
+    Actual_Current := Actual_Current + Ramp_Rate;
+    
+    (* Don't overshoot target *)
+    IF Actual_Current > Effective_Target THEN
+        Actual_Current := Effective_Target;
+    END_IF;
+    
+ELSIF Actual_Current > Effective_Target THEN
+    (* Ramping DOWN *)
+    Actual_Current := Actual_Current - Ramp_Rate;
+    
+    (* Don't undershoot target *)
+    IF Actual_Current < Effective_Target THEN
+        Actual_Current := Effective_Target;
+    END_IF;
+END_IF;
+
+(* ====================================================================
+ * SECTION 6: CONTACTOR CONTROL (PHYSICAL OUTPUT)
+ * Only close contactor if we're actually delivering current
+ * ==================================================================== *)
+
+IF Actual_Current > 0 THEN
+    Contactor_Close := TRUE;
+ELSE
+    Contactor_Close := FALSE;
+    State := 0; (* IDLE state *)
+END_IF;
+
+(* ====================================================================
+ * SECTION 7: SYSTEM HEALTH INDICATOR
+ * Green light for SCADA dashboard
+ * ==================================================================== *)
+
+System_Healthy := NOT (Alarm_Safety_Limit_Hit OR 
+                       Alarm_Thermal_Derate OR 
+                       Alarm_Comm_Lost OR 
+                       Alarm_Overtemp_Critical);
+
+(* ====================================================================
+ * SECTION 8: ENERGY METERING (FOR MOSES FITNESS FUNCTION)
+ * Accumulate energy delivered (simplified: Current x Time)
+ * This gets published to MQTT for MOSES to optimize against
+ * ==================================================================== *)
+
+IF Contactor_Close THEN
+    (* Simplified: Add (Current in 0.1A) * (1 scan cycle) to total *)
+    (* In reality, you'd integrate Power = V x I over time *)
+    Total_Energy_Delivered := Total_Energy_Delivered + (Actual_Current / 10);
+END_IF;
+
+END_PROGRAM
