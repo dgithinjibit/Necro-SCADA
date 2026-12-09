@@ -11,7 +11,7 @@ plc.connect()
 plc_lock = threading.Lock()
 
 class WriteRequest(BaseModel):
-    register: int
+    reg: int
     value: int
 
 @app.post("/api/write")
@@ -20,7 +20,7 @@ def write_register(req: WriteRequest):
     safe_value = max(0, min(65535, req.value))
     
     with plc_lock:
-        result = plc.write_register(req.register, safe_value)
+        result = plc.write_register(req.reg, safe_value)
     
     if result.isError():
         return {"status": "error", "msg": "Modbus write failed"}
