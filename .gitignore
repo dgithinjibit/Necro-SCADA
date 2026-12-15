@@ -1,0 +1,6 @@
+middleware/target/
+necro-env/
+__pycache__/
+*.pyc
+logs/
+.moses/

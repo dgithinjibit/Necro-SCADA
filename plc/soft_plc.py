@@ -7,9 +7,11 @@ Register map (holding registers, 0.1 scaling):
   106 Max_Safe_Limit     = 100  (10.0 A HARD LIMIT)
   108 Critical_Temp      = 500  (50.0 C shutdown)
   110 Ramp_Rate          = 5    (0.5 A per scan)
+  112 AI_Command_Heartbeat (toggled by each accepted command)
   200 Alarm_Clamp_Active
   201 Alarm_Overtemp
   202 Effective_Target   (post-clamp, for demo)
+  203 Alarm_Comm_Lost
 """
 import asyncio
 import struct
@@ -19,51 +21,83 @@ REG[106] = 100
 REG[108] = 500
 REG[110] = 5
 REG[104] = 250
-AMBIENT = 250
+AMBIENT_C = 25.0
+HEARTBEAT_TIMEOUT_SCANS = 50
+_last_heartbeat = REG[112]
+_heartbeat_age = 0
+_temperature_c = REG[104] / 10.0
+_last_temperature_register = REG[104]
+
+
+def scan_once():
+    """Run one deterministic PLC scan; the async loop calls this every 100 ms."""
+    global _last_heartbeat, _heartbeat_age
+    global _temperature_c, _last_temperature_register
+
+    if REG[104] != _last_temperature_register:
+        _temperature_c = REG[104] / 10.0
+        _last_temperature_register = REG[104]
+    if REG[112] != _last_heartbeat:
+        _last_heartbeat = REG[112]
+        _heartbeat_age = 0
+    else:
+        _heartbeat_age += 1
+
+    REG[203] = int(_heartbeat_age >= HEARTBEAT_TIMEOUT_SCANS)
+    ai = 0 if REG[203] else REG[100]
+    actual = REG[102]
+    temp = REG[104]
+    limit = REG[106]
+    crit = REG[108]
+    ramp = max(REG[110], 1)
+
+    # RUNG 1: communication watchdog and hard safety clamp.
+    eff = ai
+    if eff > limit:
+        eff = limit
+        REG[200] = 1
+    else:
+        REG[200] = 0
+
+    # RUNG 2: critical overtemperature trips immediately.
+    if temp >= crit:
+        eff = 0
+        actual = 0
+        REG[201] = 1
+    else:
+        REG[201] = 0
+
+    eff = max(eff, 0)
+    REG[202] = eff
+
+    # RUNG 3: smooth ramp (protect degraded chemistry).
+    if temp < crit:
+        if actual < eff:
+            actual = min(actual + ramp, eff)
+        elif actual > eff:
+            actual = max(actual - ramp, eff)
+    REG[102] = actual
+
+    # Plant model uses Celsius per one-second equivalent across ten scans.
+    amps = actual / 10.0
+    _temperature_c = max(
+        AMBIENT_C,
+        min(
+            60.0,
+            _temperature_c
+            + (amps ** 2) * 0.005
+            - (_temperature_c - AMBIENT_C) * 0.002,
+        ),
+    )
+    REG[104] = round(_temperature_c * 10)
+    _last_temperature_register = REG[104]
 
 
 async def ladder_scan():
     """Deterministic PLC scan cycle: 100 ms."""
     while True:
         await asyncio.sleep(0.1)
-        ai = REG[100]
-        actual = REG[102]
-        temp = REG[104]
-        limit = REG[106]
-        crit = REG[108]
-        ramp = REG[110]
-
-        # RUNG 1: hard safety clamp (AI cannot override)
-        eff = ai
-        if eff > limit:
-            eff = limit
-            REG[200] = 1
-        else:
-            REG[200] = 0
-
-        # RUNG 2: critical overtemp interlock
-        if temp >= crit:
-            eff = 0
-            REG[201] = 1
-        else:
-            REG[201] = 0
-
-        if eff < 0:
-            eff = 0
-        REG[202] = eff
-
-        # RUNG 3: smooth ramp (protect degraded chemistry)
-        if actual < eff:
-            actual = min(actual + ramp, eff)
-        elif actual > eff:
-            actual = max(actual - ramp, eff)
-        REG[102] = actual
-
-        # Plant simulation: I^2R heating + passive cooling
-        amps = actual / 10.0
-        heat = int((amps ** 2) * 0.6)
-        cool = int((temp - AMBIENT) * 0.02)
-        REG[104] = max(AMBIENT, min(600, temp + heat - cool))
+        scan_once()
 
 
 def handle_pdu(pdu):

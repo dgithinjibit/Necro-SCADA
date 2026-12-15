@@ -1,9 +1,10 @@
-(* ====================================================================
- * SECTION 1: COMMUNICATION WATCHDOG
- * ==================================================================== *)
-IF AI_Target_Current <> Last_AI_Target THEN
+(* SECTION 1: COMMUNICATION WATCHDOG
+ * AI_Command_Heartbeat is mapped to holding register 112 and toggled for
+ * every accepted AI setpoint command. A steady setpoint is not a lost link.
+ *)
+IF AI_Command_Heartbeat <> Last_AI_Command_Heartbeat THEN
     Comm_Watchdog_Timer := 0;
-    Last_AI_Target := AI_Target_Current;
+    Last_AI_Command_Heartbeat := AI_Command_Heartbeat;
     Alarm_Comm_Lost := FALSE;
 ELSE
     Comm_Watchdog_Timer := Comm_Watchdog_Timer + 1;
@@ -13,9 +14,7 @@ ELSE
     END_IF;
 END_IF;
 
-(* ====================================================================
- * SECTION 2: CRITICAL TEMPERATURE INTERLOCK (HARD SAFETY)
- * ==================================================================== *)
+(* SECTION 2: CRITICAL TEMPERATURE INTERLOCK *)
 IF Battery_Temp >= CRITICAL_TEMP THEN
     Effective_Target := 0;
     Actual_Current := 0;
@@ -30,9 +29,7 @@ IF Battery_Temp < (CRITICAL_TEMP - 50) THEN
     Alarm_Overtemp_Critical := FALSE;
 END_IF;
 
-(* ====================================================================
- * SECTION 3: THERMAL DERATING (ADAPTIVE SAFETY)
- * ==================================================================== *)
+(* SECTION 3: THERMAL DERATING *)
 IF Battery_Temp >= Derate_Threshold_Temp THEN
     Effective_Target := Derate_Target_Current;
     Alarm_Thermal_Derate := TRUE;
@@ -49,9 +46,7 @@ ELSE
     END_IF;
 END_IF;
 
-(* ====================================================================
- * SECTION 4: HARD SAFETY LIMIT (ABSOLUTE MAXIMUM)
- * ==================================================================== *)
+(* SECTION 4: HARD SAFETY LIMIT *)
 IF Effective_Target > Max_Safe_Limit THEN
     Effective_Target := Max_Safe_Limit;
     Alarm_Safety_Limit_Hit := TRUE;
@@ -63,9 +58,7 @@ IF Effective_Target < 0 THEN
     Effective_Target := 0;
 END_IF;
 
-(* ====================================================================
- * SECTION 5: SMOOTH RAMPING
- * ==================================================================== *)
+(* SECTION 5: SMOOTH RAMPING *)
 IF Actual_Current < Effective_Target THEN
     Actual_Current := Actual_Current + Ramp_Rate;
     IF Actual_Current > Effective_Target THEN
@@ -78,9 +71,7 @@ ELSIF Actual_Current > Effective_Target THEN
     END_IF;
 END_IF;
 
-(* ====================================================================
- * SECTION 6: CONTACTOR CONTROL
- * ==================================================================== *)
+(* SECTION 6: CONTACTOR CONTROL *)
 IF Actual_Current > 0 THEN
     Contactor_Close := TRUE;
 ELSE
@@ -88,14 +79,10 @@ ELSE
     State := 0;
 END_IF;
 
-(* ====================================================================
- * SECTION 7: SYSTEM HEALTH INDICATOR
- * ==================================================================== *)
+(* SECTION 7: SYSTEM HEALTH INDICATOR *)
 System_Healthy := NOT (Alarm_Safety_Limit_Hit OR Alarm_Thermal_Derate OR Alarm_Comm_Lost OR Alarm_Overtemp_Critical);
 
-(* ====================================================================
- * SECTION 8: ENERGY METERING
- * ==================================================================== *)
+(* SECTION 8: ENERGY METERING *)
 IF Contactor_Close THEN
     Total_Energy_Delivered := Total_Energy_Delivered + (Actual_Current / 10);
 END_IF;
